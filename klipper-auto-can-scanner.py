@@ -282,6 +282,14 @@ def main():
         logging.error(str(DEVICE_FOUND) + " devices were found, but it cannot be determined which one is the correct device.")
         sys.exit(1)
 
+    # A replaced toolhead means the old one is gone. If the configured toolhead
+    # is still on the bus, the unknown device is something else: typically a
+    # replaced main MCU (Klipper cannot reach the old main MCU, so it never
+    # assigns the toolhead). Writing its UUID to the toolhead would be wrong.
+    if CURRENT_TOOLHEAD_UUID in deviceUUIDs:
+        logging.error("The configured toolhead " + CURRENT_TOOLHEAD_UUID + " is still on the CAN bus, so " + NEW_TOOLHEAD_UUID + " is not a replaced toolhead. Check [mcu] canbus_uuid. printer.cfg is not changed.")
+        sys.exit(1)
+
     logging.info("Found suitable device UUID : " + NEW_TOOLHEAD_UUID)
 
     # make the new printer.cfg: only the canbus_uuid value of the toolhead changes
