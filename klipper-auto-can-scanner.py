@@ -1,6 +1,9 @@
 import sys
 import os
+import re
 import shutil
+import stat
+import tempfile
 from datetime import datetime
 import json
 import configparser
@@ -105,55 +108,98 @@ def parseKlipperConfig(text):
     config.read_string(text)
     return config
 
+def configToDict(config):
+    return {section: dict(config.items(section)) for section in config.sections()}
+
 def readKlipperConfig(configFile):
     try:
         with open(configFile, encoding="utf-8", newline="") as printerCfg:
-            config = parseKlipperConfig(printerCfg.read())
+            text = printerCfg.read()
+        config = parseKlipperConfig(text)
         if len(config.sections()) == 0:
-            return False, None
-        return True, config
+            return False, None, None
+        return True, config, text
     except Exception as e:
         logging.error("Failed to read klipper config : " + str(e))
-        return False, None
-    return False, None
+        return False, None, None
 
-def getSavedConfig(configFile):
-    savedConfig = []
+SECTION_HEADER_RE = re.compile(r"^\[(?P<name>[^\]]+)\]")
+UUID_OPTION_RE = re.compile(r"^(?P<head>canbus_uuid\s*[:=]\s*)(?P<value>[^\s#;]+)(?P<tail>.*)$", re.IGNORECASE)
+
+def replaceCanbusUUID(text, sectionName, newUUID):
+    # Change only the value on the canbus_uuid line of [sectionName] and keep
+    # every other byte of printer.cfg (comments, layout, SAVE_CONFIG block).
+    # Only lines starting at column 0 are looked at, so the contents of
+    # multi-line values such as gcode: are never matched.
+    lines = text.splitlines(True)
+    currentSection = None
+    targetIndex = None
+    for index, line in enumerate(lines):
+        header = SECTION_HEADER_RE.match(line)
+        if header:
+            currentSection = header.group("name")
+        elif currentSection == sectionName and UUID_OPTION_RE.match(line.rstrip("\r\n")):
+            targetIndex = index  # the last one wins, as in Klipper
+    if targetIndex is None:
+        return None
+    line = lines[targetIndex]
+    body = line.rstrip("\r\n")
+    option = UUID_OPTION_RE.match(body)
+    lines[targetIndex] = option.group("head") + newUUID + option.group("tail") + line[len(body):]
+    return "".join(lines)
+
+def fsyncDirectory(dirName):
+    dirFd = os.open(dirName, os.O_RDONLY)
     try:
-        with open(configFile) as configfile:
-            lines = configfile.readlines()
-            foundSavedConfig = False
-            for line in lines:
-                if line == "#*# <---------------------- SAVE_CONFIG ---------------------->\n":
-                    foundSavedConfig = True
-                if foundSavedConfig:
-                    savedConfig.append(line)
-    except Exception as e:
-        logging.warning("Failed to read saved config : " + str(e))
-        return False,[]
-    return True,savedConfig
+        os.fsync(dirFd)
+    finally:
+        os.close(dirFd)
 
-def writeKlipperConfig(klipperConfig,savedConfig,configFile):
-    with open(configFile, "w") as printerCfg:
-        try:
-            klipperConfig.write(printerCfg)
-        except Exception as e:
-            logging.error("Failed to write klipper config : " + str(e))
-            return False
-        
-        try:
-            if len(savedConfig) > 0:
-                printerCfg.writelines(savedConfig)
-        except Exception as e:
-            logging.error("Failed to write saved config : " + str(e))
-            return False
-    return True
+def writeKlipperConfig(text, configFile):
+    # Write a temporary file next to printer.cfg, flush it to the disk and
+    # rename it over printer.cfg, so that a power cut leaves either the old or
+    # the new file, never a truncated one. Owner and permissions are kept
+    # (the service runs as root, printer.cfg belongs to the printer user).
+    tmpPath = None
+    try:
+        path = os.path.realpath(configFile)
+        dirName = os.path.dirname(path)
+        st = os.stat(path)
+        fd, tmpPath = tempfile.mkstemp(prefix=".klipper-auto-can-scanner-", suffix=".tmp", dir=dirName)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tmpFile:
+            tmpFile.write(text)
+            tmpFile.flush()
+            os.fsync(tmpFile.fileno())
+        os.chown(tmpPath, st.st_uid, st.st_gid)
+        os.chmod(tmpPath, stat.S_IMODE(st.st_mode))
+        os.replace(tmpPath, path)
+        tmpPath = None
+        fsyncDirectory(dirName)
+        return True
+    except Exception as e:
+        logging.error("Failed to write klipper config : " + str(e))
+        if tmpPath is not None:
+            try:
+                os.unlink(tmpPath)
+            except OSError:
+                pass
+        return False
 
 def backupKlipperConfig(configFile):
-    savePath = str(os.path.dirname(configFile)) + "/" + "klipper-auto-can-scanner_backup-" + datetime.now().strftime('%Y%m%d-%H%M') + "_printer.cfg"
+    baseName = str(os.path.dirname(configFile)) + "/" + "klipper-auto-can-scanner_backup-" + datetime.now().strftime('%Y%m%d-%H%M')
+    savePath = baseName + "_printer.cfg"
+    count = 2
+    while os.path.exists(savePath):
+        # do not overwrite a backup taken in the same minute
+        savePath = baseName + "-" + str(count) + "_printer.cfg"
+        count = count + 1
     logging.info("Save printer.cfg backup as " + savePath)
     try:
-        shutil.copy(configFile, savePath)
+        st = os.stat(configFile)
+        shutil.copy2(configFile, savePath)
+        os.chown(savePath, st.st_uid, st.st_gid)
+        with open(savePath, "rb") as backupFile:
+            os.fsync(backupFile.fileno())
         return True
     except Exception as e:
         logging.error("Failed to save printer.cfg backup. Error : " + str(e))
@@ -173,7 +219,7 @@ def restartKlipper():
 def main():
     SERVICE_CONFIG = None
     KLIPPER_CONFIG = None
-    SAVED_CONFIG = []
+    KLIPPER_CONFIG_TEXT = None
     MAIN_MCU_UUID = ""
     CURRENT_TOOLHEAD_UUID = ""
 
@@ -184,13 +230,9 @@ def main():
         sys.exit(1)
 
     # read current configs
-    success, KLIPPER_CONFIG = readKlipperConfig(SERVICE_CONFIG["klipperConfigFile"])
+    success, KLIPPER_CONFIG, KLIPPER_CONFIG_TEXT = readKlipperConfig(SERVICE_CONFIG["klipperConfigFile"])
     if not success:
         logging.error("Cannot read klipper config file : " + SERVICE_CONFIG["klipperConfigFile"])
-        sys.exit(1)
-    success, SAVED_CONFIG = getSavedConfig(SERVICE_CONFIG["klipperConfigFile"])
-    if not success:
-        logging.error("Cannot read saved config file : " + SERVICE_CONFIG["klipperConfigFile"])
         sys.exit(1)
 
     # current config content check
@@ -237,7 +279,18 @@ def main():
         sys.exit(1)
 
     logging.info("Found suitable device UUID : " + NEW_TOOLHEAD_UUID)
-   
+
+    # make the new printer.cfg: only the canbus_uuid value of the toolhead changes
+    NEW_CONFIG_TEXT = replaceCanbusUUID(KLIPPER_CONFIG_TEXT, SERVICE_CONFIG["deviceConfigName"], NEW_TOOLHEAD_UUID)
+    if NEW_CONFIG_TEXT is None:
+        logging.error("canbus_uuid line of [" + SERVICE_CONFIG["deviceConfigName"] + "] was not found in " + SERVICE_CONFIG["klipperConfigFile"])
+        sys.exit(1)
+    # check that Klipper would read the new file as the old one with only that value changed
+    expectedConfig = configToDict(KLIPPER_CONFIG)
+    expectedConfig[SERVICE_CONFIG["deviceConfigName"]]["canbus_uuid"] = NEW_TOOLHEAD_UUID
+    if configToDict(parseKlipperConfig(NEW_CONFIG_TEXT)) != expectedConfig:
+        logging.error("The edited printer.cfg would change more than the toolhead canbus_uuid. printer.cfg is not changed.")
+        sys.exit(1)
 
     if SERVICE_CONFIG["backupKlipperConfig"]:
         success = backupKlipperConfig(SERVICE_CONFIG["klipperConfigFile"])
@@ -245,10 +298,8 @@ def main():
             logging.error("Failed to save printer.cfg backup")
             sys.exit(1)
 
-    # update config
-    KLIPPER_CONFIG[SERVICE_CONFIG["deviceConfigName"]]["canbus_uuid"] = NEW_TOOLHEAD_UUID
     # write config file
-    success = writeKlipperConfig(KLIPPER_CONFIG,SAVED_CONFIG,SERVICE_CONFIG["klipperConfigFile"])
+    success = writeKlipperConfig(NEW_CONFIG_TEXT, SERVICE_CONFIG["klipperConfigFile"])
     if success:
         logging.info("Klipper configuration file updated successfully.")
     else:
