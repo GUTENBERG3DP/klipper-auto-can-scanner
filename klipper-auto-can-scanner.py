@@ -10,7 +10,7 @@ import configparser
 import subprocess
 import logging
 
-VERSION = "1.0rc1-20250119"
+VERSION = "1.0rc2-20261221"
 CONFIG_FILE = "./config.json"
 LOG_FILE = "klipper-auto-can-scanner.log"
 LOG_LEVEL = logging.INFO
