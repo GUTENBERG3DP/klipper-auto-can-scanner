@@ -28,6 +28,10 @@ def getCanDeviceUUIDs(scannerPath,timeout):
         logging.info("ReturnCode : " + str(result.returncode))
         logging.info("Stdout : " + str(result.stdout))
         logging.info("Stderr : " + str(result.stderr))
+        if result.returncode != 0:
+            # e.g. the CAN interface does not exist or is down
+            logging.error("CAN scan command failed with return code " + str(result.returncode))
+            return False, deviceUUIDs
 
         lines = result.stdout.split("\n")
         logging.info("stdout line count : " + str(len(lines)))
@@ -253,7 +257,7 @@ def main():
 
     success, deviceUUIDs = getCanDeviceUUIDs(SERVICE_CONFIG["scannerPath"],SERVICE_CONFIG["scanTimeout"])
     if not success:
-        logging.error("CAN device UUID not found")
+        logging.error("CAN scan failed. printer.cfg is not changed.")
         sys.exit(1)
     if len(deviceUUIDs) == 0:
         logging.info("No CAN device found, or the devices are already configured.")
