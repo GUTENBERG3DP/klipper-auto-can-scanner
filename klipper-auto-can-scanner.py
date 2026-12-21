@@ -37,7 +37,7 @@ def getCanDeviceUUIDs(scannerPath,timeout):
                 segments = line.split(" ")
                 for segment in segments:
                     if "canbus_uuid=" in segment:
-                        uuid = segment.replace("canbus_uuid=","").replace(",","")
+                        uuid = normalizeUUID(segment.replace("canbus_uuid=","").replace(",",""))
                         logging.info("Found " + uuid + " in stdout.")
                         deviceUUIDs.append(uuid)
         logging.info("Found " + str(len(deviceUUIDs)) + " UUID(s).")
@@ -94,10 +94,21 @@ def readServiceConfig(configFile):
         return False,None
     return False,None
 
+def normalizeUUID(uuid):
+    return uuid.strip().lower()
+
+def parseKlipperConfig(text):
+    # Parse with the same rules as Klipper (klippy/configfile.py):
+    # duplicate options and sections are allowed (the last one wins),
+    # and '#' or ';' after a space starts an inline comment.
+    config = configparser.RawConfigParser(strict=False, inline_comment_prefixes=(';', '#'))
+    config.read_string(text)
+    return config
+
 def readKlipperConfig(configFile):
     try:
-        config = configparser.ConfigParser(delimiters=(':','='))
-        config.read(configFile)
+        with open(configFile, encoding="utf-8", newline="") as printerCfg:
+            config = parseKlipperConfig(printerCfg.read())
         if len(config.sections()) == 0:
             return False, None
         return True, config
@@ -188,14 +199,14 @@ def main():
             logging.error("Invalid klipper config : [mcu]")
             sys.exit(1)
         else:
-            MAIN_MCU_UUID = KLIPPER_CONFIG["mcu"]["canbus_uuid"]
+            MAIN_MCU_UUID = normalizeUUID(KLIPPER_CONFIG.get("mcu", "canbus_uuid"))
             logging.info("Current config main mcu UUID : " + MAIN_MCU_UUID)
 
     if not KLIPPER_CONFIG.has_option(SERVICE_CONFIG["deviceConfigName"],"canbus_uuid"):
         logging.error("Invalid klipper config : [" + SERVICE_CONFIG["deviceConfigName"] + "]")
         sys.exit(1)
     else:
-        CURRENT_TOOLHEAD_UUID = KLIPPER_CONFIG[SERVICE_CONFIG["deviceConfigName"]]["canbus_uuid"]
+        CURRENT_TOOLHEAD_UUID = normalizeUUID(KLIPPER_CONFIG.get(SERVICE_CONFIG["deviceConfigName"], "canbus_uuid"))
         logging.info("Current config toolhead mcu UUID : " + CURRENT_TOOLHEAD_UUID)
 
     success, deviceUUIDs = getCanDeviceUUIDs(SERVICE_CONFIG["scannerPath"],SERVICE_CONFIG["scanTimeout"])
